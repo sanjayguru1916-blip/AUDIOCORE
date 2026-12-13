@@ -1,21 +1,14 @@
-
 name: AUDIOCORE Android CI
 
 on:
   push:
-    branches:
-      - main
+    branches: ["main", "master"]
   pull_request:
-    branches:
-      - main
+    branches: ["main", "master"]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   android-build:
-    name: Build and Verify AUDIOCORE
     runs-on: ubuntu-latest
 
     steps:
@@ -26,49 +19,119 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Extract Uploaded AUDIOCORE ZIP
+        shell: bash
+        run: |
+          set -e
+          ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
+            -maxdepth 2 -type f -iname "*.zip" \
+            ! -path "*/.git/*" | head -n 1)
 
-      - name: Grant Gradle Permission
-        run: chmod +x ./gradlew
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP: $ZIP_FILE"
+            mkdir -p "$RUNNER_TEMP/audiocore-unpacked"
+            unzip -oq "$ZIP_FILE" \
+              -d "$RUNNER_TEMP/audiocore-unpacked"
+          else
+            echo "No ZIP found. Checking extracted repository files."
+          fi
 
-      - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+      - name: Locate Android Project and Gradle Wrapper
+        id: locate
+        shell: bash
+        run: |
+          set -e
+
+          WRAPPER=$(find "$GITHUB_WORKSPACE" "$RUNNER_TEMP/audiocore-unpacked" \
+            -type f -name gradlew 2>/dev/null | head -n 1)
+
+          SETTINGS=$(find "$GITHUB_WORKSPACE" "$RUNNER_TEMP/audiocore-unpacked" \
+            -type f \( -name settings.gradle.kts -o -name settings.gradle \) \
+            2>/dev/null | head -n 1)
+
+          if [ -z "$WRAPPER" ]; then
+            echo "ERROR: gradlew not found. Check ZIP contents."
+            exit 1
+          fi
+
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: Android Gradle settings file not found."
+            exit 1
+          fi
+
+          WRAPPER_DIR=$(dirname "$WRAPPER")
+          PROJECT_ROOT=$(dirname "$SETTINGS")
+
+          if [ ! -f "$WRAPPER_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "ERROR: Gradle wrapper JAR missing."
+            exit 1
+          fi
+
+          if [ ! -f "$WRAPPER_DIR/gradle/wrapper/gradle-wrapper.properties" ]; then
+            echo "ERROR: Gradle wrapper properties missing."
+            exit 1
+          fi
+
+          chmod +x "$WRAPPER"
+
+          echo "wrapper_dir=$WRAPPER_DIR" >> "$GITHUB_OUTPUT"
+          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+
+          echo "Wrapper: $WRAPPER"
+          echo "Project: $PROJECT_ROOT"
+
+      - name: Verify Gradle
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" --version
+
+      - name: Unit Tests
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" testDebugUnitTest
 
       - name: Compile Kotlin
-        run: ./gradlew compileDebugKotlin --no-daemon
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" compileDebugKotlin
 
       - name: Android Lint
-        run: ./gradlew lint --no-daemon
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" lint
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" assembleDebug
 
       - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon
+        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
+        run: ./gradlew -p "$PROJECT_ROOT" assembleRelease
 
-      - name: Verify APK Files
+      - name: Collect APK Files
+        if: success()
+        env:
+          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          test -f app/build/outputs/apk/debug/app-debug.apk
-          test -f app/build/outputs/apk/release/app-release-unsigned.apk
-          ls -lh app/build/outputs/apk/debug/
-          ls -lh app/build/outputs/apk/release/
+          mkdir -p "$GITHUB_WORKSPACE/audiocore-apk-output"
+          find "$PROJECT_ROOT" -type f -name "*.apk" \
+            -exec cp {} "$GITHUB_WORKSPACE/audiocore-apk-output/" \;
 
-      - name: Upload Debug APK
+      - name: Upload APK Artifacts
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: audiocore-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: AUDIOCORE-APKs
+          path: audiocore-apk-output/*.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: audiocore-release-apk
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-          retention-days: 14
           
