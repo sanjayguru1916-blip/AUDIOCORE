@@ -1,4 +1,3 @@
-
 name: AUDIOCORE Android CI
 
 on:
@@ -16,33 +15,25 @@ concurrency:
 
 jobs:
   android-build:
-    name: Android Build and Validation
+    name: AUDIOCORE Android Build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
-    env:
-      GRADLE_OPTS: "-Dorg.gradle.internal.instrumentation.agent=false -Xmx2048m"
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Verify Uploaded ZIP
+      - name: Verify Source ZIP
         shell: bash
         run: |
           set -euo pipefail
-
           ZIP="AUDIOCORE_FINAL_ANDROID_SOURCE.zip"
 
           if [ ! -f "$ZIP" ]; then
-            echo "::error::Source ZIP not found: $ZIP"
-            echo "Files in repository:"
+            echo "::error::Source ZIP not found"
             ls -la
             exit 1
           fi
-
-          echo "ZIP found:"
-          ls -lh "$ZIP"
 
           unzip -t "$ZIP"
 
@@ -52,147 +43,103 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract Android Source
+      - name: Extract Android Project
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$RUNNER_TEMP/audiocore-source"
-
-          unzip -q \
-            AUDIOCORE_FINAL_ANDROID_SOURCE.zip \
+          unzip -q AUDIOCORE_FINAL_ANDROID_SOURCE.zip \
             -d "$RUNNER_TEMP/audiocore-source"
 
-          echo "Extraction completed."
-
-      - name: Locate Android Project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ROOT="$RUNNER_TEMP/audiocore-source"
-
-          SETTINGS="$(find "$ROOT" \
-            -type f \
-            -name settings.gradle.kts \
-            -print -quit)"
+          SETTINGS="$(find "$RUNNER_TEMP/audiocore-source" \
+            -name settings.gradle.kts -type f -print -quit)"
 
           if [ -z "$SETTINGS" ]; then
             echo "::error::settings.gradle.kts not found"
-            find "$ROOT" -maxdepth 4 -type f | head -100
             exit 1
           fi
 
           PROJECT_ROOT="$(dirname "$SETTINGS")"
-
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+
+          test -f "$PROJECT_ROOT/app/build.gradle.kts"
 
           echo "Project root: $PROJECT_ROOT"
 
-          test -f "$PROJECT_ROOT/gradlew"
-          test -f "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.jar"
-          test -f "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.properties"
-          test -f "$PROJECT_ROOT/app/build.gradle.kts"
+      # Download official Gradle distribution directly.
+      # This deliberately bypasses gradlew and gradle-wrapper.jar.
 
-      - name: Validate Gradle Wrapper
+      - name: Download Gradle 8.10.2
         shell: bash
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
+          VERSION="8.10.2"
+          DEST="$RUNNER_TEMP/gradle-$VERSION"
 
-          chmod +x gradlew
+          curl -fL --retry 3 \
+            "https://services.gradle.org/distributions/gradle-$VERSION-bin.zip" \
+            -o "$RUNNER_TEMP/gradle.zip"
 
-          echo "Wrapper JAR integrity check..."
-          jar tf gradle/wrapper/gradle-wrapper.jar >/dev/null
+          unzip -q "$RUNNER_TEMP/gradle.zip" \
+            -d "$RUNNER_TEMP"
 
-          echo "Wrapper properties:"
-          cat gradle/wrapper/gradle-wrapper.properties
+          test -x "$DEST/bin/gradle"
 
-          echo "Wrapper validation successful."
+          echo "GRADLE_BIN=$DEST/bin/gradle" >> "$GITHUB_ENV"
 
-      - name: Configure Clean Gradle Environment
+      - name: Configure Gradle Environment
         shell: bash
         run: |
           set -euo pipefail
 
-          GRADLE_HOME="$RUNNER_TEMP/audiocore-gradle-home"
+          mkdir -p "$RUNNER_TEMP/audiocore-gradle-home"
 
-          rm -rf "$GRADLE_HOME"
-          mkdir -p "$GRADLE_HOME"
-
-          echo "GRADLE_USER_HOME=$GRADLE_HOME" >> "$GITHUB_ENV"
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/audiocore-gradle-home" \
+            >> "$GITHUB_ENV"
 
       - name: Verify Gradle
         shell: bash
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
-
           unset JAVA_TOOL_OPTIONS || true
           unset JDK_JAVA_OPTIONS || true
           unset _JAVA_OPTIONS || true
 
-          ./gradlew --version \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" --version
 
       - name: Run Unit Tests
-        shell: bash
         run: |
-          set -euo pipefail
           cd "$PROJECT_ROOT"
-
-          ./gradlew testDebugUnitTest \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" testDebugUnitTest --no-daemon --stacktrace
 
       - name: Compile Kotlin
-        shell: bash
         run: |
-          set -euo pipefail
           cd "$PROJECT_ROOT"
-
-          ./gradlew compileDebugKotlin \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" compileDebugKotlin --no-daemon --stacktrace
 
       - name: Android Lint
-        shell: bash
         run: |
-          set -euo pipefail
           cd "$PROJECT_ROOT"
-
-          ./gradlew lint \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" lint --no-daemon --stacktrace
 
       - name: Build Debug APK
-        shell: bash
         run: |
-          set -euo pipefail
           cd "$PROJECT_ROOT"
-
-          ./gradlew assembleDebug \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" assembleDebug --no-daemon --stacktrace
 
           test -n "$(find app/build/outputs/apk/debug \
-            -type f -name '*.apk' -print -quit)"
+            -name '*.apk' -type f -print -quit)"
 
       - name: Build Release APK
-        shell: bash
         run: |
-          set -euo pipefail
           cd "$PROJECT_ROOT"
-
-          ./gradlew assembleRelease \
-            --no-daemon \
-            --stacktrace
+          "$GRADLE_BIN" assembleRelease --no-daemon --stacktrace
 
           test -n "$(find app/build/outputs/apk/release \
-            -type f -name '*.apk' -print -quit)"
+            -name '*.apk' -type f -print -quit)"
 
       - name: Upload Test Reports
         if: always()
