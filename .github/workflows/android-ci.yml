@@ -4,11 +4,9 @@ on:
   push:
     branches:
       - main
-      - master
-  pull_request:
-    branches:
-      - main
-      - master
+    paths:
+      - 'AUDIOCORE_FINAL_ANDROID_SOURCE.zip'
+      - '.github/workflows/android-ci.yml'
   workflow_dispatch:
 
 permissions:
@@ -16,175 +14,111 @@ permissions:
 
 jobs:
   android-build:
-    name: AUDIOCORE Android Build
+    name: Android Build and Validation
     runs-on: ubuntu-latest
-
-    env:
-      JAVA_TOOL_OPTIONS: ""
-      JDK_JAVA_OPTIONS: ""
-      _JAVA_OPTIONS: ""
-      GRADLE_OPTS: "-Dorg.gradle.internal.instrumentation.agent=false -Xmx2048m"
-      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Verify Source ZIP
+        run: |
+          test -f AUDIOCORE_FINAL_ANDROID_SOURCE.zip
+          echo "Source ZIP found."
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Extract AUDIOCORE ZIP If Present
-        shell: bash
+      - name: Extract Android Project
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/audiocore-unpacked"
+          mkdir -p extracted_project
+          unzip -q AUDIOCORE_FINAL_ANDROID_SOURCE.zip -d extracted_project
 
-          ZIP_FILE=$(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f -iname "*.zip" ! -path "*/.git/*" | head -n 1 || true)
-
-          if [ -n "$ZIP_FILE" ]; then
-            echo "ZIP found: $ZIP_FILE"
-            unzip -oq "$ZIP_FILE" -d "$RUNNER_TEMP/audiocore-unpacked"
-          else
-            echo "No ZIP found. Using repository files."
-          fi
-
-      - name: Locate Android Gradle Project
-        id: locate
-        shell: bash
-        run: |
-          set -euo pipefail
-          WRAPPER=""
-          SETTINGS=""
-
-          for ROOT in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/audiocore-unpacked"; do
-            [ -d "$ROOT" ] || continue
-
-            FOUND_WRAPPER=$(find "$ROOT" -type f -name gradlew -not -path "*/.git/*" | head -n 1 || true)
-            FOUND_SETTINGS=$(find "$ROOT" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path "*/.git/*" | head -n 1 || true)
-
-            if [ -n "$FOUND_WRAPPER" ] && [ -n "$FOUND_SETTINGS" ]; then
-              WRAPPER="$FOUND_WRAPPER"
-              SETTINGS="$FOUND_SETTINGS"
-              break
-            fi
-          done
-
-          if [ -z "$WRAPPER" ] || [ -z "$SETTINGS" ]; then
-            echo "ERROR: Gradle project not found."
+          PROJECT_ROOT="$(find extracted_project -name settings.gradle.kts -type f -print -quit)"
+          if [ -z "$PROJECT_ROOT" ]; then
+            echo "ERROR: settings.gradle.kts not found"
             exit 1
           fi
 
-          WRAPPER_DIR=$(dirname "$WRAPPER")
-          PROJECT_ROOT=$(dirname "$SETTINGS")
+          PROJECT_ROOT="$(dirname "$PROJECT_ROOT")"
 
-          test -f "$WRAPPER_DIR/gradle/wrapper/gradle-wrapper.jar"
-          test -f "$WRAPPER_DIR/gradle/wrapper/gradle-wrapper.properties"
-
-          if [ ! -f "$PROJECT_ROOT/app/build.gradle.kts" ] && [ ! -f "$PROJECT_ROOT/app/build.gradle" ]; then
-            echo "ERROR: Android app module not found."
+          if [ ! -f "$PROJECT_ROOT/gradlew" ]; then
+            echo "ERROR: gradlew not found"
             exit 1
           fi
 
-          chmod +x "$WRAPPER"
+          if [ ! -f "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "ERROR: gradle-wrapper.jar not found"
+            exit 1
+          fi
 
-          echo "wrapper_dir=$WRAPPER_DIR" >> "$GITHUB_OUTPUT"
-          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Android project root: $PROJECT_ROOT"
 
-          echo "Wrapper: $WRAPPER"
-          echo "Project: $PROJECT_ROOT"
-
-      - name: JVM Environment Diagnostic Audit
-        shell: bash
+      - name: Prepare Gradle Wrapper
         run: |
-          echo "===== JVM ENVIRONMENT AUDIT ====="
-          echo "JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS-<unset>}"
-          echo "JDK_JAVA_OPTIONS=${JDK_JAVA_OPTIONS-<unset>}"
-          echo "_JAVA_OPTIONS=${_JAVA_OPTIONS-<unset>}"
-          echo "GRADLE_OPTS=${GRADLE_OPTS-<unset>}"
-          echo "Java version:"
-          java -version
-          echo "Java-related environment:"
-          env | grep -Ei 'JAVA|JDK|GRADLE' || true
-          echo "===== AUDIT COMPLETE ====="
+          chmod +x "$PROJECT_ROOT/gradlew"
+          unset JAVA_TOOL_OPTIONS
+          unset JDK_JAVA_OPTIONS
+          unset _JAVA_OPTIONS
 
       - name: Verify Gradle
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" --version
+          cd "$PROJECT_ROOT"
+          ./gradlew --version
 
       - name: Run Unit Tests
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" testDebugUnitTest
+          cd "$PROJECT_ROOT"
+          ./gradlew testDebugUnitTest --no-daemon
 
       - name: Compile Kotlin
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" compileDebugKotlin
+          cd "$PROJECT_ROOT"
+          ./gradlew compileDebugKotlin --no-daemon
 
       - name: Android Lint
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" lint
+          cd "$PROJECT_ROOT"
+          ./gradlew lint --no-daemon
 
       - name: Build Debug APK
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" assembleDebug
+          cd "$PROJECT_ROOT"
+          ./gradlew assembleDebug --no-daemon
 
       - name: Build Release APK
-        working-directory: ${{ steps.locate.outputs.wrapper_dir }}
-        shell: bash
-        env:
-          PROJECT_ROOT: ${{ steps.locate.outputs.project_root }}
         run: |
-          set -euo pipefail
-          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
-          ./gradlew -p "$PROJECT_ROOT" assembleRelease
+          cd "$PROJECT_ROOT"
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audiocore-test-reports
+          path: |
+            ${{ env.PROJECT_ROOT }}/app/build/reports/
+            ${{ env.PROJECT_ROOT }}/app/build/test-results/
+          if-no-files-found: ignore
 
       - name: Upload Debug APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AUDIOCORE-Debug-APK
-          path: ${{ steps.locate.outputs.project_root }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
 
       - name: Upload Release APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AUDIOCORE-Release-APK
-          path: ${{ steps.locate.outputs.project_root }}/app/build/outputs/apk/release/*.apk
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
-          retention-days: 14
           
